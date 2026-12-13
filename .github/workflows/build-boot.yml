@@ -1,0 +1,95 @@
+name: Build chopin boot.img (SukiSU + SUSFS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: 'Publish the boot.img as a release asset'
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout build assets (scripts + stock boot)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential bc bison flex libssl-dev libncurses-dev git curl wget python3 ccache zip
+          git config --global core.autocrlf input
+
+      - name: Clone kernel source (T branch, pinned SUSFS submodule)
+        run: |
+          git clone --depth=1 -b T https://github.com/maoyihao/android_kernel_chopin_android_T.git kernel
+          cd kernel
+          git submodule update --init --recursive --depth=1 || git submodule update --init --recursive
+          test -f arch/arm64/configs/chopin_user_defconfig
+          test -f fs/susfs.c
+          test -f KernelSU/kernel/Kconfig
+
+      - name: Get Proton Clang 13
+        run: |
+          git clone --depth=1 -b clang-13 https://gitlab.com/LeCmnGend/proton-clang.git clang
+          test -x clang/bin/clang
+
+      - name: Configure SUSFS and kernel version
+        run: |
+          python3 scripts/fix_defconfig.py kernel/arch/arm64/configs/chopin_user_defconfig
+          python3 scripts/fix_banner.py kernel/scripts/mkcompile_h
+          tail -25 kernel/arch/arm64/configs/chopin_user_defconfig
+
+      - name: Build kernel
+        run: |
+          export LC_ALL=C.UTF-8 LANG=C.UTF-8
+          export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
+          export KBUILD_BUILD_USER=builder
+          export KBUILD_BUILD_HOST=chopin
+          cd kernel
+          make O=out ARCH=arm64 chopin_user_defconfig
+          make -j$(nproc) O=out ARCH=arm64 \
+            CC="clang" \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE="$GITHUB_WORKSPACE/clang/bin/aarch64-linux-gnu-" \
+            CROSS_COMPILE_ARM32="$GITHUB_WORKSPACE/clang/bin/arm-linux-gnueabi-" \
+            LD=ld.lld STRIP=llvm-strip AS=llvm-as AR=llvm-ar NM=llvm-nm \
+            OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump \
+            CONFIG_NO_ERROR_ON_MISMATCH=y
+          echo "===== utsrelease ====="; cat out/include/generated/utsrelease.h
+          echo "===== compile.h ====="; cat out/include/generated/compile.h
+          echo "===== SUSFS configs ====="; grep 'CONFIG_KSU_SUSFS' out/.config
+          test -f out/arch/arm64/boot/Image.gz-dtb || \
+          test -f out/arch/arm64/boot/Image.gz || \
+          test -f out/arch/arm64/boot/Image
+
+      - name: Repack boot.img
+        run: |
+          K=kernel/out/arch/arm64/boot/Image.gz-dtb
+          [ -f "$K" ] || K=kernel/out/arch/arm64/boot/Image.gz
+          [ -f "$K" ] || K=kernel/out/arch/arm64/boot/Image
+          python3 scripts/repack_boot.py --boot boot/stock_boot_trimmed.img --kernel "$K" --output boot.img
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: chopin-susfs-boot
+          path: boot.img
+          if-no-files-found: error
+
+      - name: Publish release
+        if: ${{ inputs.publish_release }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: chopin-susfs-${{ github.run_number }}
+          name: chopin SukiSU + SUSFS boot.img
+          files: boot.img
+          generate_release_notes: false
