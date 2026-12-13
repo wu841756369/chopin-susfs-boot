@@ -1,0 +1,3 @@
+.test/
+*.img
+!boot/stock_boot_trimmed.img
