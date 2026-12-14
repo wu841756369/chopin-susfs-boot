@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Safest SUSFS config for chopin: kprobes hook + SUSFS core only.
+"""Keep manual hook (required by this tree), disable optional SUSFS features.
 
-Upstream defconfig uses CONFIG_KSU_MANUAL_HOOK=y; manual hook patches kernel
-functions directly and is the most likely cause of the logo bootloop.
-All optional SUSFS features default to y in Kconfig, so they must be explicitly
-turned off here - simply deleting them from the defconfig does nothing.
+Kprobes hook does not compile here (ksu_vfs_read_hook / ksu_input_hook undefined),
+so CONFIG_KSU_MANUAL_HOOK stays on. SUSFS sub-options default to y in Kconfig,
+so they must be explicitly switched off via 'is not set' lines.
 """
 import pathlib
 import sys
@@ -31,7 +30,6 @@ SUSFS_OPTS = [
 
 out = []
 done_lv = done_auto = False
-seen_hook = False
 for line in lines:
     if line.startswith("CONFIG_LOCALVERSION="):
         out.append('CONFIG_LOCALVERSION="-B站by吴风数码"')
@@ -39,10 +37,6 @@ for line in lines:
     elif line.startswith("CONFIG_LOCALVERSION_AUTO="):
         out.append("CONFIG_LOCALVERSION_AUTO=n")
         done_auto = True
-    elif line.startswith("CONFIG_KSU_MANUAL_HOOK"):
-        out.append("# CONFIG_KSU_MANUAL_HOOK is not set")
-        out.append("CONFIG_KSU_KPROBES_HOOK=y")
-        seen_hook = True
     elif line.startswith("CONFIG_KSU_SUSFS="):
         out.append("CONFIG_KSU_SUSFS=y")
     elif line.startswith("KSU_SUSFS_"):
@@ -53,12 +47,9 @@ if not done_lv:
     out.append('CONFIG_LOCALVERSION="-B站by吴风数码"')
 if not done_auto:
     out.append("CONFIG_LOCALVERSION_AUTO=n")
-if not seen_hook:
-    out.append("CONFIG_KSU_KPROBES_HOOK=y")
-out.append("CONFIG_KPROBES=y")
 for opt in SUSFS_OPTS:
     out.append(f"# CONFIG_{opt} is not set")
 
 path.write_text("\n".join(out) + "\n", encoding="utf-8", errors="surrogateescape")
 print(f"patched {path}")
-print("CONFIG_KSU=y, kprobes hook, CONFIG_KSU_SUSFS=y, all optional SUSFS features off")
+print("CONFIG_KSU=y, CONFIG_KSU_MANUAL_HOOK=y, CONFIG_KSU_SUSFS=y, all optional SUSFS features off")
