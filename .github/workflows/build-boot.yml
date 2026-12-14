@@ -73,10 +73,12 @@ jobs:
 
       - name: Repack boot.img
         run: |
-          K=kernel/out/arch/arm64/boot/Image.gz-dtb
-          [ -f "$K" ] || K=kernel/out/arch/arm64/boot/Image.gz
+          # Prefer plain Image.gz; Image.gz-dtb carries an appended DTB that
+          # chopin bootloader does not expect inside boot.img.
+          K=kernel/out/arch/arm64/boot/Image.gz
+          [ -f "$K" ] || K=kernel/out/arch/arm64/boot/Image.gz-dtb
           [ -f "$K" ] || K=kernel/out/arch/arm64/boot/Image
-          python3 scripts/repack_boot.py --boot boot/stock_boot_trimmed.img --kernel "$K" --output boot.img
+          python3 scripts/repack_boot.py --boot boot/stock_boot_trimmed.img --kernel "$K" --output boot.img --strip-dtb
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
