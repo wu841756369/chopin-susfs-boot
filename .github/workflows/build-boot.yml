@@ -1,8 +1,22 @@
-name: Build chopin boot.img (SukiSU + SUSFS)
+name: Build chopin boot.img (Doubao SukiSU-Nova + SUSFS)
+
+# Redmi Note 10 Pro 5G / chopin / MIUI14 A13 / Linux 4.14.186 non-GKI
+# Kernel source: wu841756369/chopin-sukisu-ultra-kernel (built by Doubao)
+#   - T branch + SukiSU-Nova builtin + SUSFS v2 manual inline hooks
+# Repack: keep exact ramdisk / MTK DTB / AVB footer from known-bootable baseline.
+# Banner patched to 4.14.186-B站by吴风数码; GNU gzip -9 -n for Android boot.
+#
+# Consumes a published AnyKernel3 release from the Doubao kernel repo, patches
+# the banner, and assembles a single complete 128MB boot.img. No recompile here
+# (the Doubao repo already builds the kernel via its own Actions).
 
 on:
   workflow_dispatch:
     inputs:
+      kernel_release:
+        description: 'Release tag in chopin-sukisu-ultra-kernel (blank = latest susfs2-full)'
+        type: string
+        default: ''
       publish_release:
         description: 'Publish the boot.img as a release asset'
         type: boolean
@@ -14,76 +28,64 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-22.04
-    timeout-minutes: 180
+    timeout-minutes: 60
 
     steps:
-      - name: Checkout build assets (scripts + stock boot)
+      - name: Checkout build assets
         uses: actions/checkout@v4
         with:
           fetch-depth: 1
 
       - name: Install dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential bc bison flex libssl-dev libncurses-dev git curl wget python3 ccache zip
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gzip python3 curl jq unzip
           git config --global core.autocrlf input
 
-      - name: Clone kernel source (T branch, pinned SUSFS submodule)
+      - name: Resolve kernel release + download AnyKernel3 zip
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KERNEL_RELEASE: ${{ inputs.kernel_release }}
         run: |
-          git clone --depth=1 -b T https://github.com/maoyihao/android_kernel_chopin_android_T.git kernel
-          cd kernel
-          git submodule update --init --recursive --depth=1 || git submodule update --init --recursive
-          test -f arch/arm64/configs/chopin_user_defconfig
-          test -f fs/susfs.c
-          test -f KernelSU/kernel/Kconfig
+          set -euo pipefail
+          REPO="wu841756369/chopin-sukisu-ultra-kernel"
+          if [ -n "$KERNEL_RELEASE" ]; then
+            TAG="$KERNEL_RELEASE"
+          else
+            TAG=$(curl -fsSL -H "Authorization: token $GH_TOKEN" \
+              "https://api.github.com/repos/$REPO/releases?per_page=30" \
+              | jq -r '[.[] | select(.tag_name | test("susfs2-full"))][0].tag_name')
+          fi
+          echo "Using kernel release: $TAG"
+          URL=$(curl -fsSL -H "Authorization: token $GH_TOKEN" \
+            "https://api.github.com/repos/$REPO/releases/tags/$TAG" \
+            | jq -r '.assets[] | select(.name | test("Anykernel3.zip$"; "i")) | .browser_download_url' | head -1)
+          test -n "$URL"
+          curl -fsSL --retry 5 -o kernel.zip "$URL"
+          unzip -o kernel.zip Image.gz
+          test -s Image.gz
+          echo "KERNEL_TAG=$TAG" >> "$GITHUB_ENV"
 
-      - name: Get Proton Clang 13
+      - name: Restore baseline skeleton (ramdisk + DTB + AVB footer)
         run: |
-          git clone --depth=1 -b clang-13 https://gitlab.com/LeCmnGend/proton-clang.git clang
-          test -x clang/bin/clang
+          set -euo pipefail
+          gzip -d -c boot/base_skeleton.img.gz > boot/base_skeleton.img
+          test "$(stat -c%s boot/base_skeleton.img)" = "134217728"
 
-      - name: Configure SUSFS and kernel version
+      - name: Patch banner + repack complete boot.img
         run: |
-          python3 scripts/fix_defconfig.py kernel/arch/arm64/configs/chopin_user_defconfig
-          python3 scripts/fix_banner.py kernel/scripts/mkcompile_h
-          tail -25 kernel/arch/arm64/configs/chopin_user_defconfig
-
-      - name: Build kernel
-        run: |
-          export LC_ALL=C.UTF-8 LANG=C.UTF-8
-          export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
-          export KBUILD_BUILD_USER=builder
-          export KBUILD_BUILD_HOST=chopin
-          cd kernel
-          make O=out ARCH=arm64 chopin_user_defconfig
-          make -j$(nproc) O=out ARCH=arm64 \
-            CC="clang" \
-            CLANG_TRIPLE=aarch64-linux-gnu- \
-            CROSS_COMPILE="$GITHUB_WORKSPACE/clang/bin/aarch64-linux-gnu-" \
-            CROSS_COMPILE_ARM32="$GITHUB_WORKSPACE/clang/bin/arm-linux-gnueabi-" \
-            LD=ld.lld STRIP=llvm-strip AS=llvm-as AR=llvm-ar NM=llvm-nm \
-            OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump \
-            CONFIG_NO_ERROR_ON_MISMATCH=y
-          echo "===== utsrelease ====="; cat out/include/generated/utsrelease.h
-          echo "===== compile.h ====="; cat out/include/generated/compile.h
-          echo "===== SUSFS configs ====="; grep 'CONFIG_KSU_SUSFS' out/.config
-          test -f out/arch/arm64/boot/Image.gz-dtb || \
-          test -f out/arch/arm64/boot/Image.gz || \
-          test -f out/arch/arm64/boot/Image
-
-      - name: Repack boot.img
-        run: |
-          # Prefer plain Image.gz; Image.gz-dtb carries an appended DTB that
-          # chopin bootloader does not expect inside boot.img.
-          K=kernel/out/arch/arm64/boot/Image.gz
-          [ -f "$K" ] || K=kernel/out/arch/arm64/boot/Image.gz-dtb
-          [ -f "$K" ] || K=kernel/out/arch/arm64/boot/Image
-          python3 scripts/repack_boot.py --boot boot/stock_boot_trimmed.img --kernel "$K" --output boot.img --strip-dtb
+          set -euo pipefail
+          python3 scripts/build_from_ultra.py \
+            --kernel Image.gz \
+            --base boot/base_skeleton.img \
+            --out boot.img
+          test "$(stat -c%s boot.img)" = "134217728"
+          sha256sum boot.img
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: chopin-susfs-boot
+          name: chopin-boot-susfs
           path: boot.img
           if-no-files-found: error
 
@@ -91,7 +93,16 @@ jobs:
         if: ${{ inputs.publish_release }}
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: chopin-susfs-${{ github.run_number }}
-          name: chopin SukiSU + SUSFS boot.img
+          tag_name: chopin-susfs-final-${{ github.run_number }}
+          name: chopin SukiSU-Nova + SUSFS boot.img (kernel ${{ env.KERNEL_TAG }})
+          body: |
+            Redmi Note 10 Pro 5G / chopin / MIUI14 A13 / 4.14.186 non-GKI
+
+            - Kernel source: wu841756369/chopin-sukisu-ultra-kernel (Doubao, T branch)
+            - Root: SukiSU-Nova builtin + SUSFS v2 inline hooks
+            - Kernel build: ${{ env.KERNEL_TAG }}
+            - Version banner: 4.14.186-B站by吴风数码
+            - Ramdisk / DTB / AVB footer: known-bootable baseline (sha256 2be1765e...)
+            - Flash: fastboot flash boot boot.img && fastboot reboot
           files: boot.img
           generate_release_notes: false
