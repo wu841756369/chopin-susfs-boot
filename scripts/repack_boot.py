@@ -31,9 +31,24 @@ def align(size, ps):
     return ((size + ps - 1) // ps) * ps
 
 
-def pack(base, kernel_path, output):
+def strip_appended_dtb(kernel):
+    """Drop bytes after the gzip stream. chopin expects a bare Image.gz."""
+    if kernel[:2] != b"\x1f\x8b":
+        return kernel
+    import zlib
+    d = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    d.decompress(kernel)
+    trimmed = kernel[:len(kernel) - len(d.unused_data)]
+    if len(trimmed) != len(kernel):
+        print(f"stripped {len(kernel) - len(trimmed)} trailing bytes (DTB)")
+    return trimmed
+
+
+def pack(base, kernel_path, output, strip_dtb=False):
     boot = parse(base)
     kernel = pathlib.Path(kernel_path).read_bytes()
+    if strip_dtb:
+        kernel = strip_appended_dtb(kernel)
     ps = boot["ps"]
     header = bytearray(boot["header"])
     struct.pack_into("<I", header, 8, len(kernel))
@@ -61,11 +76,12 @@ def main():
     ap.add_argument("--kernel")
     ap.add_argument("--output")
     ap.add_argument("--verify")
+    ap.add_argument("--strip-dtb", action="store_true")
     args = ap.parse_args()
     if args.verify:
         verify(args.verify)
     elif args.boot and args.kernel and args.output:
-        pack(args.boot, args.kernel, args.output)
+        pack(args.boot, args.kernel, args.output, args.strip_dtb)
         verify(args.output)
     else:
         ap.print_help()
